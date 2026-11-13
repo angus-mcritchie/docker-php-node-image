@@ -1,0 +1,189 @@
+const { describe, expect, test, afterEach } = require('bun:test');
+const http = require('http');
+const net = require('net');
+const { createEgressProxy, isBlockedAddress, resolvePublic } = require('./egress');
+
+const cleanups = [];
+afterEach(async () => {
+    while (cleanups.length > 0) { await cleanups.pop()(); }
+});
+
+/** A plain HTTP origin on loopback that says which path it was asked for. */
+async function origin() {
+    const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(`origin saw ${req.method} ${req.url} host=${req.headers.host}`);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    return server.address().port;
+}
+
+async function proxy(options = {}) {
+    const egress = createEgressProxy(options);
+    const port = await egress.listen();
+    cleanups.push(() => egress.close());
+    return port;
+}
+
+/** Send raw bytes to the proxy and collect everything it answers until it closes or `until` is seen. */
+function talk(port, bytes, until = null) {
+    return new Promise((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1');
+        let answer = '';
+        const done = () => { socket.destroy(); resolve(answer); };
+        socket.setTimeout(5000, () => reject(new Error(`no answer from the proxy; got: ${answer}`)));
+        socket.on('connect', () => socket.write(bytes));
+        socket.on('data', (chunk) => {
+            answer += chunk.toString('latin1');
+            if (until !== null && answer.includes(until)) { done(); }
+        });
+        socket.on('close', done);
+        socket.on('error', reject);
+    });
+}
+
+describe('which addresses the browser may reach', () => {
+    test.each([
+        ['127.0.0.1'], ['127.9.9.9'], ['0.0.0.0'], ['10.0.0.5'], ['172.16.0.1'], ['172.31.255.254'], ['192.168.1.1'],
+        ['169.254.169.254'], ['169.254.170.2'], ['100.64.0.1'], ['100.127.255.254'], ['198.18.0.1'], ['192.0.0.8'],
+        ['224.0.0.1'], ['255.255.255.255'],
+        ['::'], ['::1'], ['[::1]'], ['::ffff:127.0.0.1'], ['::ffff:10.1.2.3'], ['::ffff:a9fe:a9fe'], ['::127.0.0.1'],
+        ['64:ff9b::a9fe:a9fe'], ['2002:7f00:1::1'], ['2002:a00:1::'], ['fc00::1'], ['fd00:ec2::254'], ['fe80::1'],
+        ['fe80::1%eth0'], ['fec0::1'], ['ff02::1'], ['2001:db8::1'], ['2001::1'],
+        // Not an address at all, or not written as one: refused rather than guessed at.
+        ['localhost'], ['example.com'], ['2130706433'], ['0x7f.0.0.1'], ['127.1'], ['017700000001'], ['1.2.3'], ['1.2.3.4.5'],
+        ['256.1.1.1'], [':::1'], ['1::2::3'], [''],
+    ])('refuses %s', (address) => {
+        expect(isBlockedAddress(address)).toBe(true);
+    });
+
+    test.each([
+        ['1.1.1.1'], ['8.8.8.8'], ['93.184.216.34'], ['172.15.255.255'], ['172.32.0.1'], ['100.63.255.255'], ['100.128.0.1'],
+        ['169.253.1.1'], ['192.167.1.1'], ['198.17.1.1'], ['223.255.255.254'],
+        ['2606:4700:4700::1111'], ['[2606:4700:4700::1111]'], ['2a00:1450:4001:81b::200e'], ['::ffff:8.8.8.8'],
+        ['64:ff9b::808:808'], ['2002:808:808::1'],
+    ])('allows %s', (address) => {
+        expect(isBlockedAddress(address)).toBe(false);
+    });
+});
+
+describe('resolving a host', () => {
+    const answers = (...list) => async () => list.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+
+    test('a public name resolves to its first address', async () => {
+        expect(await resolvePublic('shop.example', { lookup: answers('93.184.216.34', '2606:4700:4700::1111') }))
+            .toEqual({ address: '93.184.216.34', family: 4 });
+    });
+
+    test('a name with any private answer is refused, whichever comes first', async () => {
+        expect((await resolvePublic('rebind.example', { lookup: answers('93.184.216.34', '10.0.0.5') })).blocked).toContain('10.0.0.5');
+        expect((await resolvePublic('rebind.example', { lookup: answers('169.254.169.254', '93.184.216.34') })).blocked).toContain('169.254.169.254');
+    });
+
+    test('an address literal is judged without a lookup', async () => {
+        const never = async () => { throw new Error('looked up'); };
+        expect((await resolvePublic('127.0.0.1', { lookup: never })).blocked).toContain('127.0.0.1');
+        expect((await resolvePublic('[::1]', { lookup: never })).blocked).toContain('::1');
+        expect(await resolvePublic('8.8.8.8', { lookup: never })).toEqual({ address: '8.8.8.8', family: 4 });
+    });
+
+    test('a name that does not resolve, or resolves to nothing, is refused', async () => {
+        expect((await resolvePublic('nope.example', { lookup: async () => { throw new Error('ENOTFOUND'); } })).blocked).toContain('cannot resolve');
+        expect((await resolvePublic('empty.example', { lookup: async () => [] })).blocked).toContain('cannot resolve');
+        expect((await resolvePublic('', {})).blocked).toBe('no host');
+    });
+
+    test('localhost and the metadata name are refused by the real resolver', async () => {
+        expect((await resolvePublic('localhost')).blocked).toBeDefined();
+    });
+});
+
+describe('the proxy', () => {
+    test('refuses a tunnel to loopback, by address and by name', async () => {
+        const port = await proxy();
+        const target = await origin();
+
+        for (const host of [`127.0.0.1:${target}`, `localhost:${target}`, `[::1]:${target}`, '169.254.169.254:80', '10.0.0.1:443']) {
+            const answer = await talk(port, `CONNECT ${host} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+            expect(answer.startsWith('HTTP/1.1 403 Forbidden')).toBe(true);
+            expect(answer).toContain('sidecar egress refused');
+        }
+    });
+
+    test('refuses a plain http request to a private address, and the origin never hears of it', async () => {
+        let heard = 0;
+        const server = http.createServer((req, res) => { heard += 1; res.end('secret'); });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+        const port = await proxy();
+
+        const answer = await talk(port, `GET http://127.0.0.1:${server.address().port}/latest/meta-data/ HTTP/1.1\r\nHost: x\r\n\r\n`);
+
+        expect(answer.startsWith('HTTP/1.1 403 Forbidden')).toBe(true);
+        expect(answer).not.toContain('secret');
+        expect(heard).toBe(0);
+    });
+
+    test('refuses a name that resolves to a private address, and logs it', async () => {
+        const logged = [];
+        const port = await proxy({ lookup: async () => [{ address: '10.20.30.40', family: 4 }], log: (entry) => logged.push(entry) });
+
+        const answer = await talk(port, 'CONNECT internal.example:443 HTTP/1.1\r\n\r\n');
+
+        expect(answer.startsWith('HTTP/1.1 403 Forbidden')).toBe(true);
+        expect(logged).toEqual([{ level: 'warn', msg: 'egress refused', host: 'internal.example', port: 443, reason: 'internal.example is not a public address (10.20.30.40)' }]);
+    });
+
+    test('carries a tunnel to an allowed host, connecting to the address it checked', async () => {
+        const target = await origin();
+        // Stands in for a public site: the name resolves to the test origin and is let through.
+        const port = await proxy({ lookup: async () => [{ address: '127.0.0.1', family: 4 }], isBlocked: () => false });
+
+        const answer = await talk(
+            port,
+            `CONNECT shop.example:${target} HTTP/1.1\r\n\r\nGET /catalogue HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n\r\n`,
+            'origin saw',
+        );
+
+        expect(answer.startsWith('HTTP/1.1 200 Connection Established')).toBe(true);
+        expect(answer).toContain('origin saw GET /catalogue host=shop.example');
+    });
+
+    test('forwards a plain http request to an allowed host with the path only', async () => {
+        const target = await origin();
+        const port = await proxy({ lookup: async () => [{ address: '127.0.0.1', family: 4 }], isBlocked: () => false });
+
+        const answer = await talk(port, `GET http://shop.example:${target}/a/b?c=1 HTTP/1.1\r\nHost: shop.example:${target}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+
+        expect(answer).toContain('200 OK');
+        expect(answer).toContain(`origin saw GET /a/b?c=1 host=shop.example:${target}`);
+    });
+
+    test('answers 502 when the allowed host is not listening', async () => {
+        const dead = await origin();
+        await cleanups.pop()();
+        const port = await proxy({ lookup: async () => [{ address: '127.0.0.1', family: 4 }], isBlocked: () => false });
+
+        const answer = await talk(port, `CONNECT shop.example:${dead} HTTP/1.1\r\n\r\n`);
+
+        expect(answer.startsWith('HTTP/1.1 502 Bad Gateway')).toBe(true);
+    });
+
+    test('refuses what is not a proxy request', async () => {
+        const port = await proxy();
+
+        expect((await talk(port, 'GET /health HTTP/1.1\r\nHost: x\r\n\r\n')).startsWith('HTTP/1.1 400')).toBe(true);
+        expect((await talk(port, 'GET ftp://example.com/ HTTP/1.1\r\n\r\n')).startsWith('HTTP/1.1 400')).toBe(true);
+        expect((await talk(port, 'CONNECT nonsense HTTP/9\r\n\r\n')).startsWith('HTTP/1.1 400')).toBe(true);
+        expect((await talk(port, 'CONNECT host:99999 HTTP/1.1\r\n\r\n')).startsWith('HTTP/1.1 400')).toBe(true);
+    });
+
+    test('listens on loopback only', async () => {
+        const egress = createEgressProxy();
+        await egress.listen();
+        cleanups.push(() => egress.close());
+
+        expect(egress.server.address().address).toBe('127.0.0.1');
+    });
+});

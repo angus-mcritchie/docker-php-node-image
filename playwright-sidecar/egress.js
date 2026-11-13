@@ -1,0 +1,259 @@
+// Egress guard for the sidecar's browser.
+//
+// The browser fetches whatever a page tells it to: the address it was sent to,
+// every redirect on the way, every script, image, form post and websocket the
+// page then asks for. Any of those can point at an address only this host can
+// reach: the app beside it, a database, the cloud metadata service
+// (169.254.169.254). Refusing such an address when the caller names it is not
+// enough, because the caller names only the first one.
+//
+// So Chromium is given one way out: a forward proxy on loopback, started here.
+// For each connection the proxy resolves the name itself, refuses it unless
+// every address it resolves to is a public one, and then connects to the
+// address it checked (never the name again, so a name that answers "public"
+// once and "private" the next time gains nothing). Redirects and sub-resources
+// are new connections, so they are checked the same way with no code of their
+// own.
+//
+// What a proxy does not carry is closed off where the browser is launched
+// (server.js): QUIC, and WebRTC's direct UDP.
+
+const net = require('net');
+const dns = require('dns');
+
+const HEADER_LIMIT = 64 * 1024;
+const HEADER_TIMEOUT_MS = 15_000;
+const CONNECT_TIMEOUT_MS = 20_000;
+
+/** "a.b.c.d" as four numbers, or null. Strict: no octal, hex or short forms. */
+function parseIPv4(text) {
+    const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+    if (!match) { return null; }
+    const parts = match.slice(1).map(Number);
+    return parts.every((part) => part <= 255) ? parts : null;
+}
+
+/** An IPv6 address as eight 16-bit numbers, or null. Handles "::" and a trailing dotted IPv4. */
+function parseIPv6(text) {
+    let address = text.split('%')[0];
+    const lastColon = address.lastIndexOf(':');
+    const tail = address.slice(lastColon + 1);
+    if (tail.includes('.')) {
+        const v4 = parseIPv4(tail);
+        if (!v4) { return null; }
+        address = `${address.slice(0, lastColon + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
+    }
+    const halves = address.split('::');
+    if (halves.length > 2) { return null; }
+    const head = halves[0] === '' ? [] : halves[0].split(':');
+    const rest = halves.length === 2 && halves[1] !== '' ? halves[1].split(':') : [];
+    const missing = 8 - head.length - rest.length;
+    if (halves.length === 1 ? missing !== 0 : missing < 1) { return null; }
+    const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...rest];
+    if (!groups.every((group) => /^[0-9a-fA-F]{1,4}$/.test(group))) { return null; }
+    return groups.map((group) => parseInt(group, 16));
+}
+
+function isBlockedIPv4([a, b, c]) {
+    return a === 0                                      // "this network"
+        || a === 10                                     // private
+        || (a === 100 && b >= 64 && b <= 127)           // carrier-grade NAT, used inside clouds
+        || a === 127                                    // loopback
+        || (a === 169 && b === 254)                     // link-local, the metadata service
+        || (a === 172 && b >= 16 && b <= 31)            // private
+        || (a === 192 && b === 0 && c === 0)            // IETF protocol assignments
+        || (a === 192 && b === 0 && c === 2)            // documentation
+        || (a === 192 && b === 168)                     // private
+        || (a === 198 && (b === 18 || b === 19))        // benchmarking
+        || (a === 198 && b === 51 && c === 100)         // documentation
+        || (a === 203 && b === 0 && c === 113)          // documentation
+        || a >= 224;                                    // multicast, reserved, broadcast
+}
+
+function isBlockedIPv6(groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    const embedded = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff];
+    const leadingZeros = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+
+    // An IPv4 address carried in an IPv6 one is judged as that IPv4 address.
+    if (leadingZeros && (g5 === 0xffff || g5 === 0)) {
+        // ::ffff:a.b.c.d (mapped), ::a.b.c.d (compatible), and :: / ::1 themselves.
+        return g5 === 0 && g6 === 0 && g7 <= 1 ? true : isBlockedIPv4(embedded);
+    }
+    if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+        return isBlockedIPv4(embedded);                 // 64:ff9b::/96, NAT64
+    }
+    if (g0 === 0x2002) {
+        return isBlockedIPv4([g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff]); // 6to4
+    }
+
+    return (g0 & 0xfe00) === 0xfc00                     // fc00::/7 unique local (fd00:ec2::254 is the AWS metadata service)
+        || (g0 & 0xffc0) === 0xfe80                     // fe80::/10 link-local
+        || (g0 & 0xffc0) === 0xfec0                     // fec0::/10 site-local, deprecated
+        || (g0 & 0xff00) === 0xff00                     // multicast
+        || (g0 === 0x2001 && g1 === 0)                  // Teredo
+        || (g0 === 0x2001 && g1 === 0x0db8)             // documentation
+        || (g0 === 0x64 && g1 === 0xff9b && g2 === 1);  // 64:ff9b:1::/48, local NAT64
+}
+
+/**
+ * Whether the browser may not connect to this address. Anything that is not
+ * plainly a public address is refused, text that is not an address included.
+ */
+function isBlockedAddress(address) {
+    const text = String(address).replace(/^\[|\]$/g, '');
+    const v4 = parseIPv4(text);
+    if (v4) { return isBlockedIPv4(v4); }
+    const v6 = text.includes(':') ? parseIPv6(text) : null;
+    return v6 ? isBlockedIPv6(v6) : true;
+}
+
+/**
+ * The address to connect to for a host, or a refusal.
+ *
+ * Every address the name resolves to has to be public: a name with one public
+ * and one private answer is refused, not tried until the private one comes up.
+ *
+ * @returns {Promise<{address: string, family: number} | {blocked: string}>}
+ */
+async function resolvePublic(host, { lookup = dns.promises.lookup, isBlocked = isBlockedAddress } = {}) {
+    const name = String(host).replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (name === '') { return { blocked: 'no host' }; }
+
+    let answers;
+    if (net.isIP(name)) {
+        answers = [{ address: name, family: net.isIP(name) }];
+    } else {
+        try {
+            answers = await lookup(name, { all: true, verbatim: true });
+        } catch (err) {
+            return { blocked: `cannot resolve ${name}` };
+        }
+    }
+    if (!Array.isArray(answers) || answers.length === 0) { return { blocked: `cannot resolve ${name}` }; }
+
+    const refused = answers.find((answer) => isBlocked(answer.address));
+    if (refused) { return { blocked: `${name} is not a public address (${refused.address})` }; }
+
+    return { address: answers[0].address, family: answers[0].family };
+}
+
+/** "host:port" or "[v6]:port" for a CONNECT line. */
+function splitHostPort(target, defaultPort) {
+    const match = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(target) || /^([^:]+)(?::(\d{1,5}))?$/.exec(target);
+    if (!match) { return null; }
+    const port = match[2] === undefined ? defaultPort : Number(match[2]);
+    return port >= 1 && port <= 65535 ? { host: match[1], port } : null;
+}
+
+function refuse(socket, status, reason) {
+    const body = `${reason}\n`;
+    // Closed outright once the answer is written: the socket is paused while a request is being
+    // judged, and a paused socket never sees the other side hang up.
+    socket.end(
+        `HTTP/1.1 ${status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`
+        + 'X-Sidecar-Egress: refused\r\nConnection: close\r\n\r\n' + body,
+        () => socket.destroy(),
+    );
+}
+
+/**
+ * The forward proxy Chromium is pointed at. Listens on loopback only.
+ *
+ * @param {{lookup?: Function, isBlocked?: Function, log?: Function}} options
+ *   `lookup` and `isBlocked` are replaceable so the tests can stand in for DNS
+ *   and reach a server on loopback; nothing else should pass them.
+ */
+function createEgressProxy(options = {}) {
+    const log = options.log || (() => {});
+
+    const server = net.createServer((client) => {
+        let head = Buffer.alloc(0);
+        const timer = setTimeout(() => client.destroy(), HEADER_TIMEOUT_MS);
+        client.on('error', () => {});
+
+        const onData = (chunk) => {
+            head = Buffer.concat([head, chunk]);
+            const end = head.indexOf('\r\n\r\n');
+            if (end === -1) {
+                if (head.length > HEADER_LIMIT) { clearTimeout(timer); refuse(client, '431 Request Header Fields Too Large', 'request head too large'); }
+                return;
+            }
+            clearTimeout(timer);
+            client.removeListener('data', onData);
+            client.pause();
+            handle(client, head.subarray(0, end).toString('latin1'), head.subarray(end + 4)).catch(() => client.destroy());
+        };
+        client.on('data', onData);
+    });
+
+    async function handle(client, headText, rest) {
+        const lines = headText.split('\r\n');
+        const [method, target, version] = lines[0].split(' ');
+        if (!method || !target || !/^HTTP\/1\.[01]$/.test(version || '')) {
+            return refuse(client, '400 Bad Request', 'not a proxy request');
+        }
+
+        let destination;
+        let forward = null;
+
+        if (method === 'CONNECT') {
+            destination = splitHostPort(target, 443);
+        } else {
+            let url;
+            try { url = new URL(target); } catch (_) { url = null; }
+            // Only http reaches here in the clear; https, wss and the rest arrive as CONNECT.
+            if (!url || url.protocol !== 'http:') {
+                return refuse(client, '400 Bad Request', 'only http and CONNECT are proxied');
+            }
+            destination = { host: url.hostname, port: url.port === '' ? 80 : Number(url.port) };
+            // The origin gets the path, not the full address, and is told to close: one request per
+            // connection, so the next request (to whatever host) is checked on a connection of its own.
+            const headers = lines.slice(1).filter((line) => !/^(proxy-connection|connection|proxy-authorization):/i.test(line));
+            forward = `${method} ${url.pathname}${url.search} ${version}\r\n${headers.join('\r\n')}${headers.length ? '\r\n' : ''}Connection: close\r\n\r\n`;
+        }
+        if (!destination) { return refuse(client, '400 Bad Request', 'bad destination'); }
+
+        const resolved = await resolvePublic(destination.host, options);
+        if (resolved.blocked) {
+            log({ level: 'warn', msg: 'egress refused', host: destination.host, port: destination.port, reason: resolved.blocked });
+            return refuse(client, '403 Forbidden', `sidecar egress refused: ${resolved.blocked}`);
+        }
+
+        // To the address that was checked, never the name again.
+        const upstream = net.connect({ host: resolved.address, port: destination.port, family: resolved.family });
+        let connected = false;
+        upstream.setTimeout(CONNECT_TIMEOUT_MS, () => upstream.destroy(new Error('connect timed out')));
+        upstream.on('error', () => {
+            if (connected || client.destroyed) { client.destroy(); return; }
+            refuse(client, '502 Bad Gateway', 'upstream connection failed');
+        });
+        upstream.on('connect', () => {
+            connected = true;
+            upstream.setTimeout(0);
+            if (forward === null) {
+                client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            } else {
+                upstream.write(forward);
+            }
+            if (rest.length > 0) { upstream.write(rest); }
+            client.pipe(upstream);
+            upstream.pipe(client);
+            client.resume();
+        });
+        client.on('close', () => upstream.destroy());
+        upstream.on('close', () => client.destroy());
+    }
+
+    return {
+        server,
+        /** @returns {Promise<number>} the port it is listening on */
+        listen: () => new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+        }),
+        close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+}
+
+module.exports = { createEgressProxy, isBlockedAddress, resolvePublic, parseIPv4, parseIPv6 };
