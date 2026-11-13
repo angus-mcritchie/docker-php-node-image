@@ -60,6 +60,7 @@ function parseIPv6(text) {
     return groups.map((group) => parseInt(group, 16));
 }
 
+// Every entry of IANA's IPv4 special-purpose registry that is not marked globally reachable.
 function isBlockedIPv4([a, b, c]) {
     return a === 0                                      // "this network"
         || a === 10                                     // private
@@ -69,6 +70,7 @@ function isBlockedIPv4([a, b, c]) {
         || (a === 172 && b >= 16 && b <= 31)            // private
         || (a === 192 && b === 0 && c === 0)            // IETF protocol assignments
         || (a === 192 && b === 0 && c === 2)            // documentation
+        || (a === 192 && b === 88 && c === 99)          // 6to4 relay anycast, deprecated; 192.88.99.2 is not globally reachable
         || (a === 192 && b === 168)                     // private
         || (a === 198 && (b === 18 || b === 19))        // benchmarking
         || (a === 198 && b === 51 && c === 100)         // documentation
