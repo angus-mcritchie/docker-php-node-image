@@ -213,6 +213,46 @@ describe('the proxy', () => {
         expect(silent.every((socket) => socket.destroyed)).toBe(true);
     }, 15000);
 
+    test('stops trying addresses when the client goes away', async () => {
+        const silent = [];
+        const many = Array.from({ length: 40 }, (_, i) => ({ address: `2001:4860:4860::${(i + 1).toString(16)}`, family: 6 }));
+        const port = await proxy({
+            lookup: async () => many,
+            isBlocked: () => false,
+            connect: () => { const socket = new net.Socket(); silent.push(socket); return socket; },
+        });
+
+        const client = net.connect(port, '127.0.0.1');
+        await new Promise((resolve) => client.on('connect', resolve));
+        client.write('CONNECT shop.example:443 HTTP/1.1\r\n\r\n');
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const startedBeforeHangUp = silent.length;
+        client.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 900));
+
+        // One or two had been started; hanging up dropped them and started no more.
+        expect(startedBeforeHangUp).toBeGreaterThanOrEqual(1);
+        expect(silent.length).toBeLessThanOrEqual(startedBeforeHangUp + 1);
+        expect(silent.every((socket) => socket.destroyed)).toBe(true);
+    }, 10000);
+
+    test('tries no more than eight of a host\'s addresses', async () => {
+        const silent = [];
+        const many = Array.from({ length: 40 }, (_, i) => ({ address: `2001:4860:4860::${(i + 1).toString(16)}`, family: 6 }));
+        const port = await proxy({
+            lookup: async () => many,
+            isBlocked: () => false,
+            connectTimeoutMs: 300,
+            connect: () => { const socket = new net.Socket(); silent.push(socket); return socket; },
+        });
+
+        const answer = await talk(port, 'CONNECT shop.example:443 HTTP/1.1\r\n\r\n');
+
+        expect(answer.startsWith('HTTP/1.1 502 Bad Gateway')).toBe(true);
+        expect(silent.length).toBe(8);
+        expect(silent.every((socket) => socket.destroyed)).toBe(true);
+    }, 15000);
+
     test('delivers the whole of a large answer to a slow reader after the origin has closed', async () => {
         const size = 8 * 1024 * 1024;
         const big = http.createServer((req, res) => {

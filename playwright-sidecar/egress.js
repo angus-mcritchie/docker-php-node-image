@@ -22,12 +22,16 @@ const net = require('net');
 const dns = require('dns');
 
 const HEADER_LIMIT = 64 * 1024;
+// What a client may send ahead while its destination is still being checked and connected to.
+const PENDING_LIMIT = 1024 * 1024;
 const HEADER_TIMEOUT_MS = 15_000;
 // How long one address is given to accept a connection.
 const CONNECT_TIMEOUT_MS = 8_000;
 // How long after starting on one address the next is started as well, as browsers do: a host
 // with dead addresses ahead of a live one costs this much each, not a full timeout each.
 const CONNECT_STAGGER_MS = 250;
+// How many of a host's addresses are tried. A name can answer with a hundred.
+const CONNECT_MAX_ADDRESSES = 8;
 // How long a client is given to hang up after its origin has, before the proxy does it for it.
 const LINGER_MS = 10_000;
 
@@ -157,8 +161,7 @@ function splitHostPort(target, defaultPort) {
 
 function refuse(socket, status, reason) {
     const body = `${reason}\n`;
-    // Closed outright once the answer is written: the socket is paused while a request is being
-    // judged, and a paused socket never sees the other side hang up.
+    // Closed outright once the answer is written, whatever the other side does next.
     socket.end(
         `HTTP/1.1 ${status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`
         + 'X-Sidecar-Egress: refused\r\nConnection: close\r\n\r\n' + body,
@@ -169,10 +172,10 @@ function refuse(socket, status, reason) {
 /**
  * The forward proxy Chromium is pointed at. Listens on loopback only.
  *
- * @param {{lookup?: Function, isBlocked?: Function, connect?: Function, log?: Function}} options
- *   `lookup`, `isBlocked` and `connect` are replaceable so the tests can stand in
- *   for DNS, reach a server on loopback and play an address that never answers;
- *   nothing else should pass them.
+ * @param {{lookup?: Function, isBlocked?: Function, connect?: Function, connectTimeoutMs?: number, log?: Function}} options
+ *   `lookup`, `isBlocked`, `connect` and `connectTimeoutMs` are replaceable so the
+ *   tests can stand in for DNS, reach a server on loopback and play an address
+ *   that never answers; nothing else should pass them.
  */
 function createEgressProxy(options = {}) {
     const log = options.log || (() => {});
@@ -191,13 +194,23 @@ function createEgressProxy(options = {}) {
             }
             clearTimeout(timer);
             client.removeListener('data', onData);
-            client.pause();
-            handle(client, head.subarray(0, end).toString('latin1'), head.subarray(end + 4)).catch(() => client.destroy());
+            // The client is kept reading while its request is judged and connected: a socket that is
+            // not being read never notices the other side hanging up, and the attempts would carry
+            // on for nobody. What it sends meanwhile is held, up to a limit, and passed on after.
+            const pending = [head.subarray(end + 4)];
+            let held = pending[0].length;
+            const hold = (more) => {
+                pending.push(more);
+                held += more.length;
+                if (held > PENDING_LIMIT) { client.destroy(); }
+            };
+            client.on('data', hold);
+            handle(client, head.subarray(0, end).toString('latin1'), pending, hold).catch(() => client.destroy());
         };
         client.on('data', onData);
     });
 
-    async function handle(client, headText, rest) {
+    async function handle(client, headText, pending, hold) {
         const lines = headText.split('\r\n');
         const [method, target, version] = lines[0].split(' ');
         if (!method || !target || !/^HTTP\/1\.[01]$/.test(version || '')) {
@@ -231,11 +244,14 @@ function createEgressProxy(options = {}) {
         }
 
         // To an address that was checked, never the name again. Each in turn until one answers.
-        const upstream = await connectFirst(resolved.addresses, destination.port);
+        const upstream = await connectFirst(resolved.addresses, destination.port, client);
+        if (client.destroyed) {
+            if (upstream) { upstream.destroy(); }
+            return;
+        }
         if (upstream === null) {
             return refuse(client, '502 Bad Gateway', 'upstream connection failed');
         }
-        if (client.destroyed) { upstream.destroy(); return; }
 
         upstream.on('error', () => client.destroy());
         // The origin closing ends the answer; it does not cut it short. What is still queued for
@@ -251,7 +267,11 @@ function createEgressProxy(options = {}) {
         } else {
             upstream.write(forward);
         }
-        if (rest.length > 0) { upstream.write(rest); }
+        // In one go, with nothing awaited between: no byte arrives between the last one held and the pipe.
+        client.removeListener('data', hold);
+        for (const chunk of pending) {
+            if (chunk.length > 0) { upstream.write(chunk); }
+        }
         client.pipe(upstream);
         upstream.pipe(client);
         client.resume();
@@ -260,10 +280,13 @@ function createEgressProxy(options = {}) {
     /**
      * A connected socket to whichever of the addresses accepts one first, or null when none does.
      * They are started in order, each a little after the one before unless that one has already
-     * failed; the first to connect is kept and the rest are dropped.
+     * failed; the first to connect is kept and the rest are dropped. If the client goes away
+     * while this is still trying, it stops: nothing more is started and what was started is dropped.
      */
-    function connectFirst(addresses, port) {
+    function connectFirst(allAddresses, port, client) {
         const connect = options.connect || net.connect;
+        const timeoutMs = options.connectTimeoutMs || CONNECT_TIMEOUT_MS;
+        const addresses = allAddresses.slice(0, CONNECT_MAX_ADDRESSES);
 
         return new Promise((resolve) => {
             const sockets = [];
@@ -272,10 +295,12 @@ function createEgressProxy(options = {}) {
             let done = false;
             let stagger = null;
 
+            const abandon = () => finish(null);
             const finish = (winner) => {
                 if (done) { return; }
                 done = true;
                 clearTimeout(stagger);
+                client.removeListener('close', abandon);
                 for (const socket of sockets) {
                     if (socket !== winner) { socket.destroy(); }
                 }
@@ -299,7 +324,7 @@ function createEgressProxy(options = {}) {
                 };
                 // Stays on for the socket's whole life: an error with nobody listening would end the process.
                 socket.on('error', fail);
-                socket.setTimeout(CONNECT_TIMEOUT_MS, fail);
+                socket.setTimeout(timeoutMs, fail);
                 socket.once('connect', () => {
                     if (over || done) { socket.destroy(); return; }
                     over = true;
@@ -309,6 +334,8 @@ function createEgressProxy(options = {}) {
                 if (started < addresses.length) { stagger = setTimeout(startNext, CONNECT_STAGGER_MS); }
             };
 
+            if (client.destroyed) { return finish(null); }
+            client.once('close', abandon);
             startNext();
         });
     }
