@@ -51,6 +51,8 @@ describe('which addresses the browser may reach', () => {
         ['::'], ['::1'], ['[::1]'], ['::ffff:127.0.0.1'], ['::ffff:10.1.2.3'], ['::ffff:a9fe:a9fe'], ['::127.0.0.1'],
         ['64:ff9b::a9fe:a9fe'], ['2002:7f00:1::1'], ['2002:a00:1::'], ['2002:808:808::1'], ['fc00::1'], ['fd00:ec2::254'],
         ['fe80::1'], ['fe80::1%eth0'], ['fec0::1'], ['ff02::1'], ['2001:db8::1'], ['2001::1'], ['2001:10::1'], ['2001:20::1'],
+        // All of 2001::/23 is set aside for protocols; benchmarking (2001:2::/48) was let through (Codex, round 2).
+        ['2001:2::1'], ['2001:1::1'], ['2001:3::1'], ['2001:4:112::1'], ['2001:1ff:ffff::1'],
         // Reserved ranges nobody thought to list: only 2000::/3 is public (Codex, round 1).
         ['100::1'], ['100:0:0:1::1'], ['64:ff9b:1::1'], ['::8.8.8.8'], ['::2'], ['1::1'], ['4000::1'], ['3fff::1'], ['e000::1'],
         // Not an address at all, or not written as one: refused rather than guessed at.
@@ -64,7 +66,7 @@ describe('which addresses the browser may reach', () => {
         ['1.1.1.1'], ['8.8.8.8'], ['93.184.216.34'], ['172.15.255.255'], ['172.32.0.1'], ['100.63.255.255'], ['100.128.0.1'],
         ['169.253.1.1'], ['192.167.1.1'], ['198.17.1.1'], ['223.255.255.254'],
         ['2606:4700:4700::1111'], ['[2606:4700:4700::1111]'], ['2a00:1450:4001:81b::200e'], ['::ffff:8.8.8.8'],
-        ['64:ff9b::808:808'], ['2001:4860:4860::8888'], ['2400:cb00::1'], ['3fff:1000::1'],
+        ['64:ff9b::808:808'], ['2001:4860:4860::8888'], ['2001:200::1'], ['2400:cb00::1'], ['3fff:1000::1'],
     ])('allows %s', (address) => {
         expect(isBlockedAddress(address)).toBe(false);
     });
@@ -178,6 +180,37 @@ describe('the proxy', () => {
 
         expect(answer).toContain('origin saw GET /after-failover');
     });
+
+    test('does not wait out an address that never answers before trying the next', async () => {
+        const target = await origin();
+        const silent = [];
+        const port = await proxy({
+            lookup: async () => [
+                { address: '2001:4860:4860::1', family: 6 }, { address: '2001:4860:4860::2', family: 6 },
+                { address: '2001:4860:4860::3', family: 6 }, { address: '2001:4860:4860::4', family: 6 },
+                { address: '127.0.0.1', family: 4 },
+            ],
+            isBlocked: () => false,
+            // The IPv6 addresses take the connection attempt and say nothing, as a route that drops packets does.
+            connect: (to) => {
+                if (to.family === 6) {
+                    const socket = new net.Socket();
+                    silent.push(socket);
+                    return socket;
+                }
+                return net.connect(to);
+            },
+        });
+
+        const startedAt = Date.now();
+        const answer = await talk(port, `GET http://shop.example:${target}/after-silence HTTP/1.1\r\nHost: shop.example\r\n\r\n`);
+
+        expect(answer).toContain('origin saw GET /after-silence');
+        // Four silent addresses at 8 s each would be 32 s, past a page's 25 s; staggered, about a second.
+        expect(Date.now() - startedAt).toBeLessThan(4000);
+        expect(silent.length).toBe(4);
+        expect(silent.every((socket) => socket.destroyed)).toBe(true);
+    }, 15000);
 
     test('delivers the whole of a large answer to a slow reader after the origin has closed', async () => {
         const size = 8 * 1024 * 1024;

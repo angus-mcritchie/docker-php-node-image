@@ -23,8 +23,11 @@ const dns = require('dns');
 
 const HEADER_LIMIT = 64 * 1024;
 const HEADER_TIMEOUT_MS = 15_000;
-// Per address: a host with several gets this long on each before the next is tried.
+// How long one address is given to accept a connection.
 const CONNECT_TIMEOUT_MS = 8_000;
+// How long after starting on one address the next is started as well, as browsers do: a host
+// with dead addresses ahead of a live one costs this much each, not a full timeout each.
+const CONNECT_STAGGER_MS = 250;
 // How long a client is given to hang up after its origin has, before the proxy does it for it.
 const LINGER_MS = 10_000;
 
@@ -90,9 +93,7 @@ function isBlockedIPv6(groups) {
     // reserved next would have gone the same way.
     if ((g0 & 0xe000) !== 0x2000) { return true; }      // ::, ::1, ::a.b.c.d, fc00::/7, fe80::/10, ff00::/8, 100::/64, ...
 
-    return (g0 === 0x2001 && g1 === 0)                  // 2001::/32 Teredo
-        || (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010)  // 2001:10::/28 ORCHID
-        || (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020)  // 2001:20::/28 ORCHIDv2
+    return (g0 === 0x2001 && g1 < 0x0200)               // 2001::/23, set aside for protocols: Teredo, benchmarking (2001:2::/48), ORCHID, the lot
         || (g0 === 0x2001 && g1 === 0x0db8)             // 2001:db8::/32 documentation
         || g0 === 0x2002                                // 2002::/16 6to4: deprecated, and it carries an IPv4 address of someone's choosing
         || (g0 === 0x3fff && (g1 & 0xf000) === 0);      // 3fff::/20 documentation
@@ -166,9 +167,10 @@ function refuse(socket, status, reason) {
 /**
  * The forward proxy Chromium is pointed at. Listens on loopback only.
  *
- * @param {{lookup?: Function, isBlocked?: Function, log?: Function}} options
- *   `lookup` and `isBlocked` are replaceable so the tests can stand in for DNS
- *   and reach a server on loopback; nothing else should pass them.
+ * @param {{lookup?: Function, isBlocked?: Function, connect?: Function, log?: Function}} options
+ *   `lookup`, `isBlocked` and `connect` are replaceable so the tests can stand in
+ *   for DNS, reach a server on loopback and play an address that never answers;
+ *   nothing else should pass them.
  */
 function createEgressProxy(options = {}) {
     const log = options.log || (() => {});
@@ -253,30 +255,59 @@ function createEgressProxy(options = {}) {
         client.resume();
     }
 
-    /** A connected socket to the first of the addresses that accepts one, or null. */
+    /**
+     * A connected socket to whichever of the addresses accepts one first, or null when none does.
+     * They are started in order, each a little after the one before unless that one has already
+     * failed; the first to connect is kept and the rest are dropped.
+     */
     function connectFirst(addresses, port) {
+        const connect = options.connect || net.connect;
+
         return new Promise((resolve) => {
-            const attempt = (index) => {
-                if (index >= addresses.length) { return resolve(null); }
-                const socket = net.connect({ host: addresses[index].address, port, family: addresses[index].family });
-                let settled = false;
-                const next = () => {
-                    if (settled) { return; }
-                    settled = true;
-                    socket.destroy();
-                    attempt(index + 1);
-                };
-                socket.setTimeout(CONNECT_TIMEOUT_MS, next);
-                socket.once('error', next);
-                socket.once('connect', () => {
-                    if (settled) { return; }
-                    settled = true;
-                    socket.setTimeout(0);
-                    socket.removeListener('error', next);
-                    resolve(socket);
-                });
+            const sockets = [];
+            let started = 0;
+            let failed = 0;
+            let done = false;
+            let stagger = null;
+
+            const finish = (winner) => {
+                if (done) { return; }
+                done = true;
+                clearTimeout(stagger);
+                for (const socket of sockets) {
+                    if (socket !== winner) { socket.destroy(); }
+                }
+                resolve(winner);
             };
-            attempt(0);
+
+            const startNext = () => {
+                clearTimeout(stagger);
+                if (done || started >= addresses.length) { return; }
+                const { address, family } = addresses[started];
+                started += 1;
+                const socket = connect({ host: address, port, family });
+                sockets.push(socket);
+                let over = false;
+                const fail = () => {
+                    if (over) { return; }
+                    over = true;
+                    socket.destroy();
+                    failed += 1;
+                    if (failed === addresses.length) { finish(null); } else { startNext(); }
+                };
+                // Stays on for the socket's whole life: an error with nobody listening would end the process.
+                socket.on('error', fail);
+                socket.setTimeout(CONNECT_TIMEOUT_MS, fail);
+                socket.once('connect', () => {
+                    if (over || done) { socket.destroy(); return; }
+                    over = true;
+                    socket.setTimeout(0);
+                    finish(socket);
+                });
+                if (started < addresses.length) { stagger = setTimeout(startNext, CONNECT_STAGGER_MS); }
+            };
+
+            startNext();
         });
     }
 
