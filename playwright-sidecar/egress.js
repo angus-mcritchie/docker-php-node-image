@@ -23,7 +23,10 @@ const dns = require('dns');
 
 const HEADER_LIMIT = 64 * 1024;
 const HEADER_TIMEOUT_MS = 15_000;
-const CONNECT_TIMEOUT_MS = 20_000;
+// Per address: a host with several gets this long on each before the next is tried.
+const CONNECT_TIMEOUT_MS = 8_000;
+// How long a client is given to hang up after its origin has, before the proxy does it for it.
+const LINGER_MS = 10_000;
 
 /** "a.b.c.d" as four numbers, or null. Strict: no octal, hex or short forms. */
 function parseIPv4(text) {
@@ -73,27 +76,26 @@ function isBlockedIPv4([a, b, c]) {
 function isBlockedIPv6(groups) {
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
     const embedded = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff];
-    const leadingZeros = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
 
-    // An IPv4 address carried in an IPv6 one is judged as that IPv4 address.
-    if (leadingZeros && (g5 === 0xffff || g5 === 0)) {
-        // ::ffff:a.b.c.d (mapped), ::a.b.c.d (compatible), and :: / ::1 themselves.
-        return g5 === 0 && g6 === 0 && g7 <= 1 ? true : isBlockedIPv4(embedded);
+    // An IPv4 address carried in an IPv6 one, in the two forms still in use, is judged as that IPv4 address.
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+        return isBlockedIPv4(embedded);                 // ::ffff:a.b.c.d, IPv4-mapped
     }
     if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
         return isBlockedIPv4(embedded);                 // 64:ff9b::/96, NAT64
     }
-    if (g0 === 0x2002) {
-        return isBlockedIPv4([g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff]); // 6to4
-    }
 
-    return (g0 & 0xfe00) === 0xfc00                     // fc00::/7 unique local (fd00:ec2::254 is the AWS metadata service)
-        || (g0 & 0xffc0) === 0xfe80                     // fe80::/10 link-local
-        || (g0 & 0xffc0) === 0xfec0                     // fec0::/10 site-local, deprecated
-        || (g0 & 0xff00) === 0xff00                     // multicast
-        || (g0 === 0x2001 && g1 === 0)                  // Teredo
-        || (g0 === 0x2001 && g1 === 0x0db8)             // documentation
-        || (g0 === 0x64 && g1 === 0xff9b && g2 === 1);  // 64:ff9b:1::/48, local NAT64
+    // Otherwise the list is of what is allowed, not of what is refused: public IPv6 is 2000::/3
+    // and nothing else. A list of refusals let 100::/64 (discard-only) through; whatever range is
+    // reserved next would have gone the same way.
+    if ((g0 & 0xe000) !== 0x2000) { return true; }      // ::, ::1, ::a.b.c.d, fc00::/7, fe80::/10, ff00::/8, 100::/64, ...
+
+    return (g0 === 0x2001 && g1 === 0)                  // 2001::/32 Teredo
+        || (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010)  // 2001:10::/28 ORCHID
+        || (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020)  // 2001:20::/28 ORCHIDv2
+        || (g0 === 0x2001 && g1 === 0x0db8)             // 2001:db8::/32 documentation
+        || g0 === 0x2002                                // 2002::/16 6to4: deprecated, and it carries an IPv4 address of someone's choosing
+        || (g0 === 0x3fff && (g1 & 0xf000) === 0);      // 3fff::/20 documentation
 }
 
 /**
@@ -114,7 +116,7 @@ function isBlockedAddress(address) {
  * Every address the name resolves to has to be public: a name with one public
  * and one private answer is refused, not tried until the private one comes up.
  *
- * @returns {Promise<{address: string, family: number} | {blocked: string}>}
+ * @returns {Promise<{address: string, family: number, addresses: Array<{address: string, family: number}>} | {blocked: string}>}
  */
 async function resolvePublic(host, { lookup = dns.promises.lookup, isBlocked = isBlockedAddress } = {}) {
     const name = String(host).replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -135,7 +137,11 @@ async function resolvePublic(host, { lookup = dns.promises.lookup, isBlocked = i
     const refused = answers.find((answer) => isBlocked(answer.address));
     if (refused) { return { blocked: `${name} is not a public address (${refused.address})` }; }
 
-    return { address: answers[0].address, family: answers[0].family };
+    // All of them, in the resolver's order: the first may be unreachable from here (an IPv6
+    // answer on a host with no IPv6 route), and a browser would have gone on to the next.
+    const addresses = answers.map((answer) => ({ address: answer.address, family: answer.family }));
+
+    return { address: addresses[0].address, family: addresses[0].family, addresses };
 }
 
 /** "host:port" or "[v6]:port" for a CONNECT line. */
@@ -220,29 +226,58 @@ function createEgressProxy(options = {}) {
             return refuse(client, '403 Forbidden', `sidecar egress refused: ${resolved.blocked}`);
         }
 
-        // To the address that was checked, never the name again.
-        const upstream = net.connect({ host: resolved.address, port: destination.port, family: resolved.family });
-        let connected = false;
-        upstream.setTimeout(CONNECT_TIMEOUT_MS, () => upstream.destroy(new Error('connect timed out')));
-        upstream.on('error', () => {
-            if (connected || client.destroyed) { client.destroy(); return; }
-            refuse(client, '502 Bad Gateway', 'upstream connection failed');
-        });
-        upstream.on('connect', () => {
-            connected = true;
-            upstream.setTimeout(0);
-            if (forward === null) {
-                client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-            } else {
-                upstream.write(forward);
-            }
-            if (rest.length > 0) { upstream.write(rest); }
-            client.pipe(upstream);
-            upstream.pipe(client);
-            client.resume();
+        // To an address that was checked, never the name again. Each in turn until one answers.
+        const upstream = await connectFirst(resolved.addresses, destination.port);
+        if (upstream === null) {
+            return refuse(client, '502 Bad Gateway', 'upstream connection failed');
+        }
+        if (client.destroyed) { upstream.destroy(); return; }
+
+        upstream.on('error', () => client.destroy());
+        // The origin closing ends the answer; it does not cut it short. What is still queued for
+        // the client is written out first (pipe ends the client when the origin does).
+        upstream.on('close', () => {
+            if (!client.writableEnded) { client.end(); }
+            setTimeout(() => client.destroy(), LINGER_MS).unref();
         });
         client.on('close', () => upstream.destroy());
-        upstream.on('close', () => client.destroy());
+
+        if (forward === null) {
+            client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        } else {
+            upstream.write(forward);
+        }
+        if (rest.length > 0) { upstream.write(rest); }
+        client.pipe(upstream);
+        upstream.pipe(client);
+        client.resume();
+    }
+
+    /** A connected socket to the first of the addresses that accepts one, or null. */
+    function connectFirst(addresses, port) {
+        return new Promise((resolve) => {
+            const attempt = (index) => {
+                if (index >= addresses.length) { return resolve(null); }
+                const socket = net.connect({ host: addresses[index].address, port, family: addresses[index].family });
+                let settled = false;
+                const next = () => {
+                    if (settled) { return; }
+                    settled = true;
+                    socket.destroy();
+                    attempt(index + 1);
+                };
+                socket.setTimeout(CONNECT_TIMEOUT_MS, next);
+                socket.once('error', next);
+                socket.once('connect', () => {
+                    if (settled) { return; }
+                    settled = true;
+                    socket.setTimeout(0);
+                    socket.removeListener('error', next);
+                    resolve(socket);
+                });
+            };
+            attempt(0);
+        });
     }
 
     return {

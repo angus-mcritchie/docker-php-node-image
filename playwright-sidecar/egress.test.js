@@ -49,8 +49,10 @@ describe('which addresses the browser may reach', () => {
         ['169.254.169.254'], ['169.254.170.2'], ['100.64.0.1'], ['100.127.255.254'], ['198.18.0.1'], ['192.0.0.8'],
         ['224.0.0.1'], ['255.255.255.255'],
         ['::'], ['::1'], ['[::1]'], ['::ffff:127.0.0.1'], ['::ffff:10.1.2.3'], ['::ffff:a9fe:a9fe'], ['::127.0.0.1'],
-        ['64:ff9b::a9fe:a9fe'], ['2002:7f00:1::1'], ['2002:a00:1::'], ['fc00::1'], ['fd00:ec2::254'], ['fe80::1'],
-        ['fe80::1%eth0'], ['fec0::1'], ['ff02::1'], ['2001:db8::1'], ['2001::1'],
+        ['64:ff9b::a9fe:a9fe'], ['2002:7f00:1::1'], ['2002:a00:1::'], ['2002:808:808::1'], ['fc00::1'], ['fd00:ec2::254'],
+        ['fe80::1'], ['fe80::1%eth0'], ['fec0::1'], ['ff02::1'], ['2001:db8::1'], ['2001::1'], ['2001:10::1'], ['2001:20::1'],
+        // Reserved ranges nobody thought to list: only 2000::/3 is public (Codex, round 1).
+        ['100::1'], ['100:0:0:1::1'], ['64:ff9b:1::1'], ['::8.8.8.8'], ['::2'], ['1::1'], ['4000::1'], ['3fff::1'], ['e000::1'],
         // Not an address at all, or not written as one: refused rather than guessed at.
         ['localhost'], ['example.com'], ['2130706433'], ['0x7f.0.0.1'], ['127.1'], ['017700000001'], ['1.2.3'], ['1.2.3.4.5'],
         ['256.1.1.1'], [':::1'], ['1::2::3'], [''],
@@ -62,7 +64,7 @@ describe('which addresses the browser may reach', () => {
         ['1.1.1.1'], ['8.8.8.8'], ['93.184.216.34'], ['172.15.255.255'], ['172.32.0.1'], ['100.63.255.255'], ['100.128.0.1'],
         ['169.253.1.1'], ['192.167.1.1'], ['198.17.1.1'], ['223.255.255.254'],
         ['2606:4700:4700::1111'], ['[2606:4700:4700::1111]'], ['2a00:1450:4001:81b::200e'], ['::ffff:8.8.8.8'],
-        ['64:ff9b::808:808'], ['2002:808:808::1'],
+        ['64:ff9b::808:808'], ['2001:4860:4860::8888'], ['2400:cb00::1'], ['3fff:1000::1'],
     ])('allows %s', (address) => {
         expect(isBlockedAddress(address)).toBe(false);
     });
@@ -71,9 +73,13 @@ describe('which addresses the browser may reach', () => {
 describe('resolving a host', () => {
     const answers = (...list) => async () => list.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
 
-    test('a public name resolves to its first address', async () => {
+    test('a public name resolves to all its addresses, in the resolver\'s order', async () => {
         expect(await resolvePublic('shop.example', { lookup: answers('93.184.216.34', '2606:4700:4700::1111') }))
-            .toEqual({ address: '93.184.216.34', family: 4 });
+            .toEqual({
+                address: '93.184.216.34',
+                family: 4,
+                addresses: [{ address: '93.184.216.34', family: 4 }, { address: '2606:4700:4700::1111', family: 6 }],
+            });
     });
 
     test('a name with any private answer is refused, whichever comes first', async () => {
@@ -85,7 +91,7 @@ describe('resolving a host', () => {
         const never = async () => { throw new Error('looked up'); };
         expect((await resolvePublic('127.0.0.1', { lookup: never })).blocked).toContain('127.0.0.1');
         expect((await resolvePublic('[::1]', { lookup: never })).blocked).toContain('::1');
-        expect(await resolvePublic('8.8.8.8', { lookup: never })).toEqual({ address: '8.8.8.8', family: 4 });
+        expect(await resolvePublic('8.8.8.8', { lookup: never })).toMatchObject({ address: '8.8.8.8', family: 4 });
     });
 
     test('a name that does not resolve, or resolves to nothing, is refused', async () => {
@@ -159,6 +165,47 @@ describe('the proxy', () => {
         expect(answer).toContain('200 OK');
         expect(answer).toContain(`origin saw GET /a/b?c=1 host=shop.example:${target}`);
     });
+
+    test('goes on to the next address when the first does not answer', async () => {
+        const target = await origin();
+        // 127.0.0.3 has nothing listening on that port; a browser would have tried the next address too.
+        const port = await proxy({
+            lookup: async () => [{ address: '127.0.0.3', family: 4 }, { address: '127.0.0.1', family: 4 }],
+            isBlocked: () => false,
+        });
+
+        const answer = await talk(port, `GET http://shop.example:${target}/after-failover HTTP/1.1\r\nHost: shop.example\r\n\r\n`);
+
+        expect(answer).toContain('origin saw GET /after-failover');
+    });
+
+    test('delivers the whole of a large answer to a slow reader after the origin has closed', async () => {
+        const size = 8 * 1024 * 1024;
+        const big = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size, Connection: 'close' });
+            res.end(Buffer.alloc(size, 0x61));
+        });
+        await new Promise((resolve) => big.listen(0, '127.0.0.1', resolve));
+        cleanups.push(() => new Promise((resolve) => big.close(resolve)));
+        const port = await proxy({ lookup: async () => [{ address: '127.0.0.1', family: 4 }], isBlocked: () => false });
+
+        const received = await new Promise((resolve, reject) => {
+            const socket = net.connect(port, '127.0.0.1');
+            let bytes = 0;
+            socket.setTimeout(20000, () => reject(new Error(`stalled at ${bytes} bytes`)));
+            socket.on('connect', () => socket.write(`GET http://big.example:${big.address().port}/ HTTP/1.1\r\nHost: big.example\r\n\r\n`));
+            socket.on('data', (chunk) => {
+                bytes += chunk.length;
+                // Reads in bursts, so the proxy is left holding data when the origin hangs up.
+                socket.pause();
+                setTimeout(() => socket.resume(), 2);
+            });
+            socket.on('close', () => resolve(bytes));
+            socket.on('error', reject);
+        });
+
+        expect(received).toBeGreaterThanOrEqual(size);
+    }, 30000);
 
     test('answers 502 when the allowed host is not listening', async () => {
         const dead = await origin();
