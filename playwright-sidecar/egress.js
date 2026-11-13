@@ -151,6 +151,23 @@ async function resolvePublic(host, { lookup = dns.promises.lookup, isBlocked = i
     return { address: addresses[0].address, family: addresses[0].family, addresses };
 }
 
+/**
+ * The addresses with the two families taking turns, each family in the resolver's order and the
+ * resolver's first choice first. A name with many IPv6 answers ahead of its IPv4 one then gets
+ * its IPv4 address tried second, not after the cap on attempts has been used up.
+ */
+function byTurns(addresses) {
+    if (addresses.length === 0) { return []; }
+    const first = addresses.filter((entry) => entry.family === addresses[0].family);
+    const other = addresses.filter((entry) => entry.family !== addresses[0].family);
+    const turns = [];
+    for (let i = 0; i < Math.max(first.length, other.length); i++) {
+        if (i < first.length) { turns.push(first[i]); }
+        if (i < other.length) { turns.push(other[i]); }
+    }
+    return turns;
+}
+
 /** "host:port" or "[v6]:port" for a CONNECT line. */
 function splitHostPort(target, defaultPort) {
     const match = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(target) || /^([^:]+)(?::(\d{1,5}))?$/.exec(target);
@@ -286,7 +303,7 @@ function createEgressProxy(options = {}) {
     function connectFirst(allAddresses, port, client) {
         const connect = options.connect || net.connect;
         const timeoutMs = options.connectTimeoutMs || CONNECT_TIMEOUT_MS;
-        const addresses = allAddresses.slice(0, CONNECT_MAX_ADDRESSES);
+        const addresses = byTurns(allAddresses).slice(0, CONNECT_MAX_ADDRESSES);
 
         return new Promise((resolve) => {
             const sockets = [];
@@ -351,4 +368,4 @@ function createEgressProxy(options = {}) {
     };
 }
 
-module.exports = { createEgressProxy, isBlockedAddress, resolvePublic, parseIPv4, parseIPv6 };
+module.exports = { createEgressProxy, isBlockedAddress, resolvePublic, parseIPv4, parseIPv6, byTurns };

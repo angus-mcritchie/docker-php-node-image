@@ -1,7 +1,7 @@
 const { describe, expect, test, afterEach } = require('bun:test');
 const http = require('http');
 const net = require('net');
-const { createEgressProxy, isBlockedAddress, resolvePublic } = require('./egress');
+const { createEgressProxy, isBlockedAddress, resolvePublic, byTurns } = require('./egress');
 
 const cleanups = [];
 afterEach(async () => {
@@ -189,17 +189,18 @@ describe('the proxy', () => {
             lookup: async () => [
                 { address: '2001:4860:4860::1', family: 6 }, { address: '2001:4860:4860::2', family: 6 },
                 { address: '2001:4860:4860::3', family: 6 }, { address: '2001:4860:4860::4', family: 6 },
-                { address: '127.0.0.1', family: 4 },
+                // Given as the same family as the rest, so that it comes last and not second (the families take turns).
+                { address: '127.0.0.1', family: 6 },
             ],
             isBlocked: () => false,
-            // The IPv6 addresses take the connection attempt and say nothing, as a route that drops packets does.
+            // The first four take the connection attempt and say nothing, as a route that drops packets does.
             connect: (to) => {
-                if (to.family === 6) {
+                if (to.host !== '127.0.0.1') {
                     const socket = new net.Socket();
                     silent.push(socket);
                     return socket;
                 }
-                return net.connect(to);
+                return net.connect({ host: to.host, port: to.port });
             },
         });
 
@@ -235,6 +236,37 @@ describe('the proxy', () => {
         expect(silent.length).toBeLessThanOrEqual(startedBeforeHangUp + 1);
         expect(silent.every((socket) => socket.destroyed)).toBe(true);
     }, 10000);
+
+    test('reaches the one IPv4 address behind more IPv6 ones than it will try', async () => {
+        const target = await origin();
+        const silent = [];
+        const port = await proxy({
+            lookup: async () => [
+                ...Array.from({ length: 12 }, (_, i) => ({ address: `2001:4860:4860::${(i + 1).toString(16)}`, family: 6 })),
+                { address: '127.0.0.1', family: 4 },
+            ],
+            isBlocked: () => false,
+            connect: (to) => {
+                if (to.family === 6) { const socket = new net.Socket(); silent.push(socket); return socket; }
+                return net.connect(to);
+            },
+        });
+
+        const answer = await talk(port, `GET http://shop.example:${target}/v4-behind-v6 HTTP/1.1\r\nHost: shop.example\r\n\r\n`);
+
+        expect(answer).toContain('origin saw GET /v4-behind-v6');
+        expect(silent.length).toBe(1);
+    }, 10000);
+
+    test('the two address families take turns, the resolver\'s first choice first', () => {
+        const v6 = (n) => ({ address: `2001:4860::${n}`, family: 6 });
+        const v4 = (n) => ({ address: `93.184.216.${n}`, family: 4 });
+
+        expect(byTurns([v6(1), v6(2), v6(3), v4(1)])).toEqual([v6(1), v4(1), v6(2), v6(3)]);
+        expect(byTurns([v4(1), v4(2), v6(1), v6(2)])).toEqual([v4(1), v6(1), v4(2), v6(2)]);
+        expect(byTurns([v4(1), v4(2)])).toEqual([v4(1), v4(2)]);
+        expect(byTurns([])).toEqual([]);
+    });
 
     test('tries no more than eight of a host\'s addresses', async () => {
         const silent = [];
