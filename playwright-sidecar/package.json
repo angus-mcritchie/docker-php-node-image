@@ -7,7 +7,9 @@
         "node": ">=20"
     },
     "scripts": {
-        "start": "node server.js"
+        "start": "node server.js",
+        "test": "bun test",
+        "verify:egress": "bun verify-egress.js"
     },
     "dependencies": {
         "fastify": "^5.1.0",

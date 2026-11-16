@@ -4,6 +4,14 @@ All notable changes to the images in this repo.
 
 ## `playwright-sidecar`
 
+### 0.2.0 - unreleased
+
+- The browser's outbound connections go through an in-process forward proxy (`egress.js`) that resolves each host itself, refuses any address that is not public (private, loopback, link-local, carrier-grade NAT, reserved; IPv4 and IPv6) and connects to the address it checked. Redirects and everything a page loads are covered, since each is a new connection
+- QUIC is disabled and WebRTC is kept behind the proxy
+- `/fetch` and `/session/:id/navigate` open `http` and `https` addresses only (and `about:blank`)
+- `EGRESS_GUARD=off` turns the guard off for local development; it warns at start
+- Tests: `bun test` (address rules and the proxy), `bun verify-egress.js` (with a real browser)
+
 ### 0.1.0 - 2026-05-25
 
 - Initial release. Headless Chromium sidecar for the Launchpad source pipeline

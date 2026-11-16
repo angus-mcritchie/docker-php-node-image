@@ -21,6 +21,7 @@ const { addExtra } = require('playwright-extra');
 const stealthPlugin = require('puppeteer-extra-plugin-stealth')();
 const { chromium: rebrowserChromium } = require('rebrowser-playwright');
 const crypto = require('crypto');
+const { createEgressProxy, resolvePublic } = require('./egress');
 
 const chromium = addExtra(rebrowserChromium);
 chromium.use(stealthPlugin);
@@ -36,6 +37,9 @@ const SESSION_SWEEP_MS = 30_000;
 const SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024;
 const EVALUATE_TIMEOUT_MS = 5_000;
 const NAV_LOAD_STATES = new Set(['networkidle', 'load', 'domcontentloaded']);
+// The browser's only way out is a proxy that refuses addresses that are not public (egress.js).
+// `EGRESS_GUARD=off` is for a developer pointing the sidecar at a fixture on their own machine.
+const EGRESS_GUARD = process.env.EGRESS_GUARD !== 'off';
 
 // Real Chrome stable UAs. Rotated per context spin-up.
 const UA_POOL = [
@@ -55,6 +59,13 @@ const VIEWPORT_POOL = [
 
 const pickRandom = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
+if (!EGRESS_GUARD) {
+    console.warn(JSON.stringify({
+        level: 'warn',
+        msg: 'EGRESS_GUARD is off; the browser can reach private and loopback addresses. Do not run this way in production.',
+    }));
+}
+
 if (AUTH_TOKEN === '') {
     console.warn(JSON.stringify({
         level: 'warn',
@@ -66,6 +77,9 @@ const fastify = Fastify({ logger: false });
 
 /** @type {import('playwright').Browser | null} */
 let browser = null;
+
+/** @type {ReturnType<typeof createEgressProxy> | null} */
+let egress = null;
 
 const pool = Array.from({ length: POOL_SIZE }, () => ({ context: null, inUse: false, uses: 0 }));
 
@@ -113,6 +127,26 @@ const clamp = (v, fallback = DEFAULT_TIMEOUT_MS, cap = 120_000) =>
     (Number.isFinite(v) && v > 0) ? Math.min(v, cap) : fallback;
 const touch = (session) => { session.expiresAt = Date.now() + SESSION_IDLE_MS; };
 const str = (v) => typeof v === 'string' ? v : '';
+
+/**
+ * Why the browser will not be sent to this address, or null when it may go.
+ *
+ * The proxy refuses the connection in any case; asking first gives the caller
+ * a sentence instead of a network error. It also keeps the browser to http and
+ * https (and about:blank, which a caller uses to leave a page): the proxy never
+ * sees a file: address, and that one reads this container's own disk.
+ */
+async function refusedDestination(target) {
+    if (target === 'about:blank') { return null; }
+    let url;
+    try { url = new URL(target); } catch (_) { return 'destination refused: not a web address'; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return 'destination refused: only http and https addresses are opened';
+    }
+    if (!EGRESS_GUARD) { return null; }
+    const resolved = await resolvePublic(url.hostname);
+    return resolved.blocked ? `destination refused: ${resolved.blocked}` : null;
+}
 
 /**
  * Open a page in a slot with optional per-request header overrides. Increments
@@ -199,6 +233,9 @@ fastify.post('/fetch', async (request, reply) => {
             const s = response.status();
             if (s >= 300 && s < 400) { redirects.push({ url: response.url(), status: s }); }
         });
+
+        const refusal = await refusedDestination(targetUrl);
+        if (refusal) { throw new Error(refusal); }
 
         const response = await page.goto(targetUrl, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
         if (response) { status = response.status(); }
@@ -354,6 +391,9 @@ fastify.post('/session/:id/navigate', sessionRoute('POST /session/:id/navigate',
     const timeout = clamp(body.timeout_ms);
     const waitFor = str(body.wait_for) || null;
 
+    const refusal = await refusedDestination(url);
+    if (refusal) { throw new Error(refusal); }
+
     const response = await session.page.goto(url, { timeout, waitUntil: 'domcontentloaded' });
     const status = response ? response.status() : null;
     session.lastNavigationStatus = status;
@@ -495,9 +535,22 @@ const sweeper = setInterval(() => {
 }, SESSION_SWEEP_MS);
 
 async function start() {
+    const guard = {};
+    const guardArgs = [];
+    if (EGRESS_GUARD) {
+        egress = createEgressProxy({ log });
+        const proxyPort = await egress.listen();
+        // `<-loopback>` takes away Chromium's habit of reaching localhost directly, round the proxy.
+        guard.proxy = { server: `http://127.0.0.1:${proxyPort}`, bypass: '<-loopback>' };
+        // What a proxy does not carry: QUIC goes by UDP, and so does WebRTC unless it is told to stay behind the proxy.
+        guardArgs.push('--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    }
+
     browser = await chromium.launch({
         headless: true,
+        ...guard,
         args: [
+            ...guardArgs,
             // The most important anti-detection flag in modern Chromium —
             // removes the `Navigator.webdriver` exposure flag even before the
             // stealth plugin patches it.
@@ -515,6 +568,7 @@ async function start() {
         port: PORT,
         pool_size: POOL_SIZE,
         auth_enabled: AUTH_TOKEN !== '',
+        egress_guard: EGRESS_GUARD,
         session_idle_ms: SESSION_IDLE_MS,
         stealth: true,
     });
@@ -534,6 +588,9 @@ async function shutdown(signal) {
     }
     if (browser) {
         try { await browser.close(); } catch (_) {}
+    }
+    if (egress) {
+        try { await egress.close(); } catch (_) {}
     }
     process.exit(0);
 }
