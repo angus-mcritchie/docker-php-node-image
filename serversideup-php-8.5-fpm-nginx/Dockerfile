@@ -1,8 +1,10 @@
 # Pinned to a release tag rather than the floating 8.5-fpm-nginx tag, so a rebuild only moves the base
-# on purpose. v5.0.3 = PHP 8.5.12 + nginx 1.30.6, session upload progress off (CVE-2026-115560).
+# on purpose. v5.1.5 = PHP 8.5.13 + nginx 1.30.7: PHP's 19 Nov 2026 security release (17 CVEs, 7
+# critical, including CVE-2026-115560 now fixed in PHP itself), nginx's HTTP/2 + TLS 1.3 fixes, and
+# serversideup's v5.1.3 fpm-nginx hardening (security.limit_extensions = .php, 404 for missing scripts).
 # v5 changed OPcache defaults (validate_timestamps 0, bigger pools) and added TRUSTED_PROXY; apps that
 # bind-mount code with OPcache on must set PHP_OPCACHE_VALIDATE_TIMESTAMPS=1 themselves.
-FROM ghcr.io/serversideup/php:8.5-fpm-nginx-v5.0.3 AS upstream
+FROM ghcr.io/serversideup/php:8.5-fpm-nginx-v5.1.5 AS upstream
 
 ############################################
 # Brotli filter module for nginx
