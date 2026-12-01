@@ -21,6 +21,14 @@ All notable changes to the images in this repo.
 - Bearer-token auth via `PLAYWRIGHT_AUTH_TOKEN`; idle session sweep at 30s, default 120s TTL
 - Multi-arch: linux/amd64 + linux/arm64
 
+## `serversideup-php-8.6-fpm-nginx`
+
+## 1.0.0 - 2026-12-02
+
+- First PHP 8.6 image: serversideup v5.2.2 (`8.6-fpm-nginx-v5.2.2`), PHP 8.6.0 (ZTS upstream), nginx 1.30.8; brotli module built against 1.30.8
+- Same extensions and tools as `serversideup-php-8.5-fpm-nginx:2.1.0` (imagick from source with AVIF encode, node 24, bun, ffmpeg, mydumper 1.0.3, awscli)
+- Upstream: phpredis from its development branch (6.3.0RC1) until a stable release supports 8.6; v5.2.1's fix for the stock `/index.php/...` open redirect (GHSA-3634-2fr7-xpw4)
+
 ## `serversideup-php-8.5-fpm-nginx`
 
 ## 2.1.0 - 2026-11-20
