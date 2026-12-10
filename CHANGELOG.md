@@ -31,6 +31,12 @@ All notable changes to the images in this repo.
 
 ## `serversideup-php-8.5-fpm-nginx`
 
+## 2.1.1 - 2026-12-11
+
+- Rebuild on serversideup v5.2.5 (base pinned to `8.5-fpm-nginx-v5.2.5`): nginx 1.30.7 → 1.30.9, F5's six medium CVEs (CVE-2026-141128 TLS 1.3 worker crash with `SSL_MODE` mixed/full; CVE-2026-137663, CVE-2026-141132, CVE-2026-141133, CVE-2026-141135, CVE-2026-141138 need non-default config), plus 1.30.8's CVE-2026-132779 (`ssl_early_data`); the brotli module is rebuilt against 1.30.9
+- From serversideup v5.2.1: the stock `/index.php/...` redirect no longer redirects off-site (GHSA-3634-2fr7-xpw4) and only redirects GET/HEAD
+- PHP stays 8.5.13
+
 ## 2.1.0 - 2026-11-20
 
 - Rebuild on serversideup v5.1.5 (base pinned to `8.5-fpm-nginx-v5.1.5`): PHP 8.5.12 → 8.5.13, php.net's 19 Nov 2026 security release (17 CVEs, 7 critical: CVE-2026-129182, CVE-2026-129474, CVE-2026-129496, CVE-2026-129289 PHP-FPM request smuggling, and the session RCEs CVE-2026-115560, CVE-2026-126714, CVE-2026-129481)
