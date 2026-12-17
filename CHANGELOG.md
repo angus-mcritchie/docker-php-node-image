@@ -23,6 +23,11 @@ All notable changes to the images in this repo.
 
 ## `serversideup-php-8.6-fpm-nginx`
 
+## 1.1.0 - 2026-12-18
+
+- Rebuild on serversideup v5.2.8 (base pinned to `8.6-fpm-nginx-v5.2.8`): PHP 8.6.0 → 8.6.1, php.net's 17 Dec 2026 security release (15 CVEs; CVE-2024-8928, aborted uploads leaving temp files, is the one that reaches the image as shipped)
+- nginx 1.30.8 → 1.30.9 (v5.2.5's six medium CVEs, among them CVE-2026-141128); the brotli module is rebuilt against 1.30.9
+
 ## 1.0.0 - 2026-12-02
 
 - First PHP 8.6 image: serversideup v5.2.2 (`8.6-fpm-nginx-v5.2.2`), PHP 8.6.0 (ZTS upstream), nginx 1.30.8; brotli module built against 1.30.8
@@ -30,6 +35,11 @@ All notable changes to the images in this repo.
 - Upstream: phpredis from its development branch (6.3.0RC1) until a stable release supports 8.6; v5.2.1's fix for the stock `/index.php/...` open redirect (GHSA-3634-2fr7-xpw4)
 
 ## `serversideup-php-8.5-fpm-nginx`
+
+## 2.2.0 - 2026-12-18
+
+- Rebuild on serversideup v5.2.8 (base pinned to `8.5-fpm-nginx-v5.2.8`): PHP 8.5.13 → 8.5.14, php.net's 17 Dec 2026 security release (15 CVEs; CVE-2024-8928, aborted uploads leaving temp files, is the one that reaches the image as shipped; CVE-2026-150690 OPcache type confusion where OPcache is on)
+- nginx stays 1.30.9; the brotli module is rebuilt
 
 ## 2.1.1 - 2026-12-11
 

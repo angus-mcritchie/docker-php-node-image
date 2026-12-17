@@ -1,9 +1,12 @@
 # Pinned to a release tag rather than the floating 8.6-fpm-nginx tag, so a rebuild only moves the base
-# on purpose. v5.2.2 = PHP 8.6.0 + nginx 1.30.8, and carries v5.2.1's fpm-nginx open-redirect fix
-# (GHSA-3634-2fr7-xpw4: /index.php/%5Cevil.example redirected off-site).
+# on purpose. v5.2.8 = PHP 8.6.1 + nginx 1.30.9: PHP's 17 Dec 2026 security release (15 CVEs; the one
+# that reaches these images as shipped is CVE-2024-8928, aborted uploads leaving temp files behind),
+# and v5.2.5's nginx 1.30.9 (six medium CVEs, among them CVE-2026-141128, a TLS 1.3 worker crash).
+# Carries v5.2.1's fpm-nginx open-redirect fix (GHSA-3634-2fr7-xpw4: /index.php/%5Cevil.example
+# redirected off-site).
 # v5 OPcache defaults: validate_timestamps 0, bigger pools; apps that bind-mount code with OPcache on
 # must set PHP_OPCACHE_VALIDATE_TIMESTAMPS=1 themselves. TRUSTED_PROXY defaults to cloudflare.
-FROM ghcr.io/serversideup/php:8.6-fpm-nginx-v5.2.2 AS upstream
+FROM ghcr.io/serversideup/php:8.6-fpm-nginx-v5.2.8 AS upstream
 
 ############################################
 # Brotli filter module for nginx

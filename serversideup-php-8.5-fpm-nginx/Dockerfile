@@ -1,12 +1,14 @@
 # Pinned to a release tag rather than the floating 8.5-fpm-nginx tag, so a rebuild only moves the base
-# on purpose. v5.2.5 = PHP 8.5.13 + nginx 1.30.9: nginx's six medium CVEs of Dec 2026 (CVE-2026-141128
-# TLS 1.3 worker crash and five that need non-default config), on top of v5.2.2's nginx 1.30.8
-# (CVE-2026-132779, ssl_early_data) and v5.2.1's fix for the stock /index.php/... open redirect.
+# on purpose. v5.2.8 = PHP 8.5.14 + nginx 1.30.9: PHP's 17 Dec 2026 security release (15 CVEs; the one
+# that reaches these images as shipped is CVE-2024-8928, aborted uploads leaving temp files behind).
+# v5.2.5 brought nginx's six medium CVEs of Dec 2026 (CVE-2026-141128 TLS 1.3 worker crash and five
+# that need non-default config), on top of v5.2.2's nginx 1.30.8 (CVE-2026-132779, ssl_early_data) and
+# v5.2.1's fix for the stock /index.php/... open redirect.
 # v5.1.5 brought PHP's 19 Nov 2026 security release and v5.1.3's fpm-nginx hardening
 # (security.limit_extensions = .php, 404 for missing scripts).
 # v5 changed OPcache defaults (validate_timestamps 0, bigger pools) and added TRUSTED_PROXY; apps that
 # bind-mount code with OPcache on must set PHP_OPCACHE_VALIDATE_TIMESTAMPS=1 themselves.
-FROM ghcr.io/serversideup/php:8.5-fpm-nginx-v5.2.5 AS upstream
+FROM ghcr.io/serversideup/php:8.5-fpm-nginx-v5.2.8 AS upstream
 
 ############################################
 # Brotli filter module for nginx
